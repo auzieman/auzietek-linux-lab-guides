@@ -1,0 +1,9 @@
+services:
+  grafana:
+    image: grafana/grafana-oss:11.1.4
+    ports:
+      - "3000:3000"
+    volumes:
+      - /srv/grafana/data:/var/lib/grafana
+      - /srv/grafana/provisioning:/etc/grafana/provisioning
+    restart: unless-stopped
