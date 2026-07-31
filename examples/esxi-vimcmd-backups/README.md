@@ -1,104 +1,186 @@
-# ESXi vim-cmd Backup Pattern
+# ESXi 8.x Backup and Recovery Patterns for Serious Labs
 
-This is a practical lab backup pattern for ESXi hosts where you do not have a
-full commercial backup platform or supported storage integration.
+Status: reviewable guide refresh, scripts are teaching helpers pending live ESXi
+validation
 
-Use vendor-supported backup tooling when you have it. This guide exists because
-many labs and small environments still need to understand the lower-level
-pieces: VM identity, power state, snapshots, datastore copies, and restore
-checks.
+The old Auzietek ESXi backup note came from a useful place: when you do not have
+enterprise backup tooling or NetApp-grade storage integration, you still need to
+understand VM identity, power state, datastore paths, snapshots, copies, and
+restore proof.
 
-## Operator loop
+That lesson still matters in the ESXi 8.x era. The difference is that we need
+to be much clearer about the jobs involved.
+
+## Three different backup jobs
+
+Do not call one shell loop “the backup.” Separate the work:
+
+1. ESXi host configuration backup and restore.
+2. VM inventory/config capture.
+3. VM disk and application/data backup.
+
+Those three jobs have different tools, risks, restore constraints, and evidence.
+
+## 1. Host configuration backup
+
+Broadcom's current ESXi guidance still documents host configuration backup with
+`vim-cmd hostsvc/firmware/sync_config` followed by
+`vim-cmd hostsvc/firmware/backup_config`.
+
+Teaching form:
+
+```bash
+ssh root@esxi-host 'vim-cmd hostsvc/firmware/sync_config'
+ssh root@esxi-host 'vim-cmd hostsvc/firmware/backup_config'
+```
+
+Restore is not just “copy it back.” Current guidance requires attention to:
+
+- matching ESXi build/version;
+- host UUID behavior;
+- force restore only when the UUID mismatch is understood;
+- reboot implications;
+- TPM-backed encrypted configuration constraints.
+
+Treat host configuration backup as a host recovery accelerator, not a substitute
+for reinstall media, licensing records, switch configuration, storage knowledge,
+and VM/application backups.
+
+## 2. VM inventory and configuration capture
+
+`vim-cmd vmsvc/getallvms` remains a useful teaching tool because it shows the
+VMID and VMX datastore path. That path is often the most important fact to
+record before any backup action.
+
+This kit includes:
 
 ```text
-inventory -> VM ID lookup -> power/quiesce decision -> copy/snapshot -> restore state -> validate
+scripts/
+  capture-vm-inventory.sh
+  backup-host-config.sh
+  validate-manifest.sh
+examples/
+  vmhosts.example
+  esx01.vmguests.example
 ```
 
-## Example VM state probe
+The inventory script records:
+
+- ESXi host;
+- requested VM name;
+- exact VMID match;
+- power state;
+- VMX datastore path;
+- summary output;
+- manifest checksums.
+
+The old script used loose `grep`. That was fine for a sketch, but real scripts
+should avoid matching `app` when the host has `app`, `app-old`, and `app-test`.
+
+## 3. VM disk and application/data backup
+
+VM disk backup can be approached several ways:
+
+- supported enterprise backup product;
+- vCenter/PowerCLI workflow;
+- guest-level backup;
+- datastore-level copy while powered off;
+- hypervisor snapshot plus storage-side snapshot;
+- ZFS/TrueNAS/NAS snapshot and replication pattern.
+
+The historical Auzietek version suspended a VM, triggered an LVM snapshot of the
+storage volume, then resumed the VM. That is still a useful mental model:
+
+```text
+known VM -> safe state decision -> storage snapshot -> resume -> validate
+```
+
+In a modern lab, the storage layer is more likely to be ZFS or TrueNAS than a
+hand-rolled LVM volume. The same warning applies: a storage snapshot is only as
+trustworthy as the consistency point you created before taking it.
+
+## Safe decision points
+
+Before touching a VM, decide:
+
+- Is this a host config backup, inventory capture, or VM data backup?
+- Is the VM powered on?
+- Does the guest support quiesced snapshots?
+- Is application-consistent backup required?
+- Is suspend acceptable?
+- Is there an isolated restore network for proof?
+- Is there enough space for snapshot/copy growth?
+
+## Example inventory run
+
+Create a host list:
+
+```text
+examples/vmhosts.example
+```
+
+For each host, create a VM list named after the host:
+
+```text
+examples/esx01.vmguests.example
+```
+
+Then run:
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-vmhosts_file="${1:-vmhosts}"
-
-while read -r vmhost; do
-  [ -z "$vmhost" ] && continue
-  echo "### ESXi host: $vmhost"
-
-  guests_file="${vmhost}.vmguests"
-  while read -r vmguest; do
-    [ -z "$vmguest" ] && continue
-    echo "Guest: $vmguest"
-
-    vmgid=$(
-      ssh "$vmhost" \
-        "vim-cmd vmsvc/getallvms | awk -v name='$vmguest' '$0 ~ name {print \\$1; exit}'"
-    )
-
-    if [ -z "$vmgid" ]; then
-      echo "  not found"
-      continue
-    fi
-
-    state=$(ssh "$vmhost" "vim-cmd vmsvc/power.getstate '$vmgid' | grep -v Retrieved")
-    echo "  vmid=$vmgid state=$state"
-  done < "$guests_file"
-done < "$vmhosts_file"
+./scripts/capture-vm-inventory.sh examples/vmhosts.example ./evidence
 ```
 
-## Storage-side snapshot sketch
+Expected evidence tree:
 
-The historical script used LVM snapshots. A modern lab might use ZFS, TrueNAS,
-or a NAS target instead.
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-vol="${1:?usage: snapshot-lvm-volume VOLNAME}"
-slot_file="/etc/snapshots/${vol}.last"
-mkdir -p /etc/snapshots /mnt/snapshots
-
-if [ ! -f "$slot_file" ]; then
-  echo "0" > "$slot_file"
-fi
-
-slot=$(cat "$slot_file")
-[ "$slot" -gt 0 ] && slot=0
-
-mountpoint="/mnt/snapshots/${vol}.${slot}"
-mkdir -p "$mountpoint"
-umount "$mountpoint" 2>/dev/null || true
-lvremove -f "/dev/nas0/${vol}.${slot}" 2>/dev/null || true
-
-sizeraw=$(du -sk "/mnt/${vol}" | cut -f1)
-size=$(awk "BEGIN { printf \"%d\", ${sizeraw} * 1.15 }")
-
-lvcreate -L"${size}k" -s -n "${vol}.${slot}" "/dev/nas0/${vol}"
-mount "/dev/nas0/${vol}.${slot}" "$mountpoint"
-
-echo $((slot + 1)) > "$slot_file"
+```text
+evidence/
+  esx01/
+    manifest.tsv
+    manifest.tsv.sha256
+    VMNAME.summary.txt
 ```
 
-## ESXi 8 lab caveats
+## Restore proof
 
-- Use SSH keys with a dedicated automation identity where possible.
-- Resolve VM IDs exactly; avoid loose `grep` matching in real scripts.
-- Record VMX paths and datastore names before acting.
-- Prefer guest-aware quiesce or snapshots over suspend when the guest supports
-  it.
-- Keep backup manifests beside the copied data.
-- Test restore into an isolated network.
+A backup pattern is not trusted until restore has been tested.
 
-## Validation
+Minimum isolated restore proof:
 
-At minimum:
+1. select one non-production VM;
+2. restore into an isolated port group or lab host;
+3. keep the restored VM disconnected from production networks;
+4. boot it;
+5. verify filesystem/application health;
+6. record exact source, destination, timestamps, and checksums;
+7. delete the restore test if it was temporary.
 
-```bash
-vim-cmd vmsvc/getallvms
-vim-cmd vmsvc/power.getstate VMID
-ls -lah /vmfs/volumes/DATASTORE/VMNAME
-```
+## Teaching scripts versus supported products
 
-And always prove a restore path before trusting the backup.
+This repo teaches the low-level shape so operators understand what their backup
+product is doing and what evidence matters.
+
+It does not claim:
+
+- shell scripts are equivalent to VADP-aware backup products;
+- storage snapshots are automatically application-consistent;
+- suspend is always safe;
+- ESXi host configuration restore works across arbitrary hardware/build/UUID
+  changes.
+
+The operator's job is to match the pattern to the risk.
+
+## Validation status
+
+Static review completed:
+
+- script shell syntax kept POSIX/Bash-simple;
+- exact match helper avoids loose VM name grep;
+- manifest and checksum paths are explicit.
+
+Pending live validation:
+
+- run against an ESXi 8.x lab host;
+- compare VMID/path capture with web UI inventory;
+- confirm host config bundle retrieval path;
+- validate isolated restore procedure with a disposable VM.

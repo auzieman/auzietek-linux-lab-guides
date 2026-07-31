@@ -1,0 +1,4 @@
+<%= $motd_message %>
+
+Managed by the Auzietek Linux Users OpenVox teaching kit.
+If this file drifts, the next apply should repair it.
